@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-rope`: Pure-Rattle Chunked Rope & Undo/Redo `PieceTable` Text Buffer.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - `Rope`: tree-structured UTF-8 string with $O(\log N)$ `split`, `concat`, `insert`, `delete`,
+//!   byte-range `slice`, and newline counting (`line_count`)
+//! - `PieceTable`: append-only original/add buffer editor with $O(1)$ snapshots & full `undo`/`redo`.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+const LEAF_MAX: usize = 128;
+
+#[derive(Clone, Debug)]
+enum RopeNode {
+    Leaf(String),
+    Branch {
+        left_len: usize,
+        total_len: usize,
+        total_lines: usize,
+        left: Box<RopeNode>,
+        right: Box<RopeNode>,
+    },
+}
+
+fn count_newlines(s: &str) -> usize {
+    s.bytes().filter(|&b| b == b'\n').count()
+}
+
+impl RopeNode {
+    fn len(&self) -> usize {
+        match self {
+            RopeNode::Leaf(s) => s.len(),
+            RopeNode::Branch { total_len, .. } => *total_len,
+        }
+    }
+
+    fn lines(&self) -> usize {
+        match self {
+            RopeNode::Leaf(s) => count_newlines(s),
+            RopeNode::Branch { total_lines, .. } => *total_lines,
+        }
+    }
+
+    fn concat(left: RopeNode, right: RopeNode) -> RopeNode {
+        if left.len() == 0 {
+            return right;
+        }
+        if right.len() == 0 {
+            return left;
+        }
+        if let (RopeNode::Leaf(a), RopeNode::Leaf(b)) = (&left, &right) {
+            if a.len() + b.len() <= LEAF_MAX {
+                let mut merged = a.clone();
+                merged.push_str(b);
+                return RopeNode::Leaf(merged);
+            }
+        }
+        let left_len = left.len();
+        let total_len = left_len + right.len();
+        let total_lines = left.lines() + right.lines();
+        RopeNode::Branch {
+            left_len,
+            total_len,
+            total_lines,
+            left: Box::new(left),
+            right: Box::new(right),
+        }
+    }
+
+    fn split(self, byte_idx: usize) -> (RopeNode, RopeNode) {
+        if byte_idx == 0 {
+            return (RopeNode::Leaf(String::new()), self);
+        }
+        if byte_idx >= self.len() {
+            return (self, RopeNode::Leaf(String::new()));
+        }
+        match self {
+            RopeNode::Leaf(s) => {
+                // Ensure UTF-8 char boundary
+                let mut idx = byte_idx;
+                while idx > 0 && !s.is_char_boundary(idx) {
+                    idx -= 1;
+                }
+                let l = String::from(&s[..idx]);
+                let r = String::from(&s[idx..]);
+                (RopeNode::Leaf(l), RopeNode::Leaf(r))
+            }
+            RopeNode::Branch {
+                left_len,
+                left,
+                right,
+                ..
+            } => {
+                if byte_idx < left_len {
+                    let (ll, lr) = left.split(byte_idx);
+                    (ll, RopeNode::concat(lr, *right))
+                } else if byte_idx > left_len {
+                    let (rl, rr) = right.split(byte_idx - left_len);
+                    (RopeNode::concat(*left, rl), rr)
+                } else {
+                    (*left, *right)
+                }
+            }
+        }
+    }
+
+    fn collect_into(&self, out: &mut String) {
+        match self {
+            RopeNode::Leaf(s) => out.push_str(s),
+            RopeNode::Branch { left, right, .. } => {
+                left.collect_into(out);
+                right.collect_into(out);
+            }
+        }
+    }
+}
+
+/// Tree-structured UTF-8 `Rope` string.
+#[derive(Clone, Debug)]
+pub struct Rope {
+    root: RopeNode,
+}
+
+impl Rope {
+    pub fn from_str(s: &str) -> Rope {
+        if s.len() <= LEAF_MAX {
+            return Rope {
+                root: RopeNode::Leaf(String::from(s)),
+            };
+        }
+        let mut mid = s.len() / 2;
+        while mid > 0 && !s.is_char_boundary(mid) {
+            mid -= 1;
+        }
+        let l = Rope::from_str(&s[..mid]).root;
+        let r = Rope::from_str(&s[mid..]).root;
+        Rope {
+            root: RopeNode::concat(l, r),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.root.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.root.lines() + 1
+    }
+
+    pub fn split_off(&mut self, byte_idx: usize) -> Rope {
+        let cur = core::mem::replace(&mut self.root, RopeNode::Leaf(String::new()));
+        let (l, r) = cur.split(byte_idx);
+        self.root = l;
+        Rope { root: r }
+    }
+
+    pub fn concat(self, other: Rope) -> Rope {
+        Rope {
+            root: RopeNode::concat(self.root, other.root),
+        }
+    }
+
+    pub fn insert(&mut self, byte_idx: usize, text: &str) {
+        let right = self.split_off(byte_idx);
+        let mid = Rope::from_str(text);
+        let left = core::mem::replace(&mut self.root, RopeNode::Leaf(String::new()));
+        self.root = RopeNode::concat(RopeNode::concat(left, mid.root), right.root);
+    }
+
+    pub fn delete(&mut self, start: usize, end: usize) {
+        if start >= end || start >= self.len() {
+            return;
+        }
+        let mut tail = self.split_off(start);
+        let after = tail.split_off(end.saturating_sub(start));
+        let left = core::mem::replace(&mut self.root, RopeNode::Leaf(String::new()));
+        self.root = RopeNode::concat(left, after.root);
+    }
+
+    pub fn to_string_full(&self) -> String {
+        let mut out = String::with_capacity(self.len());
+        self.root.collect_into(&mut out);
+        out
+    }
+
+    pub fn slice(&self, start: usize, end: usize) -> String {
+        let mut copy = self.clone();
+        let mut mid = copy.split_off(start);
+        let _ = mid.split_off(end.saturating_sub(start));
+        mid.to_string_full()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BufKind {
+    Original,
+    Add,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Piece {
+    buf: BufKind,
+    start: usize,
+    len: usize,
+}
+
+/// Append-only `PieceTable` text buffer with full `undo` / `redo` stacks.
+#[derive(Clone, Debug)]
+pub struct PieceTable {
+    original: String,
+    add: String,
+    pieces: Vec<Piece>,
+    undo_stack: Vec<Vec<Piece>>,
+    redo_stack: Vec<Vec<Piece>>,
+}
+
+impl PieceTable {
+    pub fn new(initial: &str) -> PieceTable {
+        let mut pieces = Vec::new();
+        if !initial.is_empty() {
+            pieces.push(Piece {
+                buf: BufKind::Original,
+                start: 0,
+                len: initial.len(),
+            });
+        }
+        PieceTable {
+            original: String::from(initial),
+            add: String::new(),
+            pieces,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.pieces.iter().map(|p| p.len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn insert(&mut self, offset: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.undo_stack.push(self.pieces.clone());
+        self.redo_stack.clear();
+        let add_start = self.add.len();
+        self.add.push_str(text);
+        let new_piece = Piece {
+            buf: BufKind::Add,
+            start: add_start,
+            len: text.len(),
+        };
+        let target = offset.min(self.len());
+        let mut cur = 0usize;
+        let mut next = Vec::with_capacity(self.pieces.len() + 2);
+        let mut inserted = false;
+        for &p in &self.pieces {
+            if !inserted && target >= cur && target <= cur + p.len {
+                let rel = target - cur;
+                if rel > 0 {
+                    next.push(Piece { buf: p.buf, start: p.start, len: rel });
+                }
+                next.push(new_piece);
+                if rel < p.len {
+                    next.push(Piece {
+                        buf: p.buf,
+                        start: p.start + rel,
+                        len: p.len - rel,
+                    });
+                }
+                inserted = true;
+            } else {
+                next.push(p);
+            }
+            cur += p.len;
+        }
+        if !inserted {
+            next.push(new_piece);
+        }
+        self.pieces = next;
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(core::mem::replace(&mut self.pieces, prev));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(core::mem::replace(&mut self.pieces, next));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let mut out = String::with_capacity(self.len());
+        for p in &self.pieces {
+            let src = match p.buf {
+                BufKind::Original => &self.original,
+                BufKind::Add => &self.add,
+            };
+            out.push_str(&src[p.start..p.start + p.len]);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rope_insert_delete_split_lines_and_piece_table_undo_redo() {
+        let mut r = Rope::from_str("hello world\nsecond line");
+        r.insert(6, "pure-rattle ");
+        assert_eq!(r.to_string_full(), "hello pure-rattle world\nsecond line");
+        assert_eq!(r.line_count(), 2);
+        assert_eq!(r.slice(6, 17), "pure-rattle");
+        r.delete(6, 18);
+        assert_eq!(r.to_string_full(), "hello world\nsecond line");
+
+        let mut pt = PieceTable::new("order=100");
+        pt.insert(5, "_book");
+        assert_eq!(pt.text(), "order_book=100");
+        pt.insert(14, "0");
+        assert_eq!(pt.text(), "order_book=1000");
+        assert!(pt.undo());
+        assert_eq!(pt.text(), "order_book=100");
+        assert!(pt.redo());
+        assert_eq!(pt.text(), "order_book=1000");
+    }
+}

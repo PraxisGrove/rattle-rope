@@ -1,0 +1,6 @@
+{
+  "name": "rattle_rope_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}
